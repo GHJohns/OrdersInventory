@@ -2,7 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const items = require('./models/items');
 const variants = require('./models/variants');
-const db = require('./database/db'); // Better-SQLite3 connection
+const db = require('./database/db'); // better-sqlite3 connection
 
 const app = express();
 
@@ -48,132 +48,150 @@ db.prepare(`
   )
 `).run();
 
+// Ensure `notes` column exists on orders (since the app uses it)
+(function ensureNotesColumn() {
+  try {
+    const cols = db.prepare(`PRAGMA table_info(orders)`).all();
+    const hasNotes = cols.some(c => String(c.name).toLowerCase() === 'notes');
+    if (!hasNotes) {
+      db.prepare(`ALTER TABLE orders ADD COLUMN notes TEXT`).run();
+    }
+  } catch (e) {
+    console.error('Failed to ensure orders.notes column:', e);
+  }
+})();
+
+// =====================
+// Helpers
+// =====================
+
+// Return a single order with embedded items (joined by itemId -> items.id)
+function getOrderWithItems(orderId) {
+  const order = db.prepare(`SELECT * FROM orders WHERE id = ?`).get(orderId);
+  if (!order) return null;
+
+  const itemsForOrder = db.prepare(`
+    SELECT 
+      i.itemNumber      AS itemNumber,
+      i.name            AS name,
+      i.category        AS category,
+      i.collection      AS collection,
+      oi.quantity       AS quantity
+    FROM order_items oi
+    JOIN items i ON i.id = oi.itemId
+    WHERE oi.orderId = ?
+    ORDER BY oi.rowid ASC
+  `).all(orderId);
+
+  return { ...order, items: itemsForOrder };
+}
+
 // =====================
 // Orders Routes
 // =====================
 
-// Update an existing order
-// server.js (add this PUT handler where your other /api/orders routes live)
-app.put('/api/orders/:id', async (req, res) => {
-  const orderId = Number(req.params.id);
-  const { customerName, notes, items, touchTimestamp } = req.body || {};
-
-  if (!orderId || !customerName || !Array.isArray(items) || items.length === 0) {
-    return res.status(400).json({ error: 'Invalid payload: require customerName and non-empty items[]' });
-  }
-
-  try {
-    const existing = await db.get('SELECT * FROM orders WHERE id = ?', [orderId]);
-    if (!existing) {
-      return res.status(404).json({ error: 'Order not found' });
-    }
-
-    // Update header (optionally bump createdAt so it sorts to top on edit)
-    if (touchTimestamp) {
-      await db.run(
-        "UPDATE orders SET customerName = ?, notes = ?, createdAt = datetime('now') WHERE id = ?",
-        [customerName, notes || '', orderId]
-      );
-    } else {
-      await db.run(
-        "UPDATE orders SET customerName = ?, notes = ? WHERE id = ?",
-        [customerName, notes || '', orderId]
-      );
-    }
-
-    // Replace items (simple + predictable)
-    await db.run('DELETE FROM order_items WHERE orderId = ?', [orderId]);
-    for (const it of items) {
-      const itemNumber = (it.itemNumber || '').trim();
-      const quantity = Number(it.quantity) || 0;
-      if (!itemNumber || quantity <= 0) continue;
-      await db.run(
-        'INSERT INTO order_items (orderId, itemNumber, quantity) VALUES (?, ?, ?)',
-        [orderId, itemNumber, quantity]
-      );
-    }
-
-    // Return updated order (header + items) so client can rely on the response
-    const updated = await db.get('SELECT * FROM orders WHERE id = ?', [orderId]);
-    const updatedItems = await db.all(
-      `SELECT oi.itemNumber, oi.quantity,
-              i.name, i.category, i.collection
-         FROM order_items oi
-         LEFT JOIN items i ON i.itemNumber = oi.itemNumber
-        WHERE oi.orderId = ?
-        ORDER BY oi.rowid ASC`,
-      [orderId]
-    );
-
-    return res.status(200).json({ ...updated, items: updatedItems });
-  } catch (err) {
-    console.error('PUT /api/orders/:id failed:', err);
-    return res.status(500).json({ error: 'Failed to update order' });
-  }
-});
-
-
-
-
-// Get all orders with items, createdAt formatted as ISO 8601 UTC
-
-
-
-// server.js
-// GET all orders with embedded items (client will sort/limit to 20)
+// GET all orders with embedded items
 app.get('/api/orders', (req, res) => {
   try {
-    const orders = db.prepare('SELECT * FROM orders').all();
+    const rows = db.prepare('SELECT * FROM orders').all();
 
     const itemsStmt = db.prepare(`
-      SELECT oi.itemNumber, oi.quantity,
-             i.name, i.category, i.collection
+      SELECT 
+        i.itemNumber      AS itemNumber,
+        i.name            AS name,
+        i.category        AS category,
+        i.collection      AS collection,
+        oi.quantity       AS quantity
       FROM order_items oi
-      LEFT JOIN items i ON i.itemNumber = oi.itemNumber
+      JOIN items i ON i.id = oi.itemId
       WHERE oi.orderId = ?
       ORDER BY oi.rowid ASC
     `);
 
-    const result = orders.map(o => ({
+    const orders = rows.map(o => ({
       ...o,
       items: itemsStmt.all(o.id)
     }));
 
-    res.json(result);
+    res.json(orders);
   } catch (err) {
     console.error('GET /api/orders failed:', err);
     res.status(500).json({ error: 'Failed to fetch orders' });
   }
 });
 
-
-
-// Get one order by ID with createdAt as ISO 8601 UTC
-// server.js
 // GET single order with embedded items
 app.get('/api/orders/:id', (req, res) => {
   try {
     const orderId = Number(req.params.id);
-    const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
+    const order = getOrderWithItems(orderId);
     if (!order) return res.status(404).json({ error: 'Order not found' });
-
-    const items = db.prepare(`
-      SELECT oi.itemNumber, oi.quantity,
-             i.name, i.category, i.collection
-      FROM order_items oi
-      LEFT JOIN items i ON i.itemNumber = oi.itemNumber
-      WHERE oi.orderId = ?
-      ORDER BY oi.rowid ASC
-    `).all(orderId);
-
-    res.json({ ...order, items });
+    res.json(order);
   } catch (err) {
     console.error('GET /api/orders/:id failed:', err);
     res.status(500).json({ error: 'Failed to fetch order' });
   }
 });
 
+// Update an existing order in-place (same ID). If `touchTimestamp` is true, bump createdAt.
+app.put('/api/orders/:id', (req, res) => {
+  const orderId = Number(req.params.id);
+  const { customerName, notes, items: payloadItems, touchTimestamp } = req.body || {};
 
+  if (!orderId || !customerName || !Array.isArray(payloadItems) || payloadItems.length === 0) {
+    return res.status(400).json({ error: 'Invalid payload: require customerName and non-empty items[]' });
+  }
+
+  try {
+    const exists = db.prepare(`SELECT id FROM orders WHERE id = ?`).get(orderId);
+    if (!exists) return res.status(404).json({ error: 'Order not found' });
+
+    // Resolve itemNumber -> itemId and compute totalQuantity
+    const findItem = db.prepare(`SELECT id FROM items WHERE itemNumber = ?`);
+    const inserts = [];
+    let totalQuantity = 0;
+
+    for (const it of payloadItems) {
+      const itemNumber = (it.itemNumber || '').trim();
+      const quantity = Number(it.quantity) || 0;
+      if (!itemNumber || quantity <= 0) continue;
+
+      const found = findItem.get(itemNumber);
+      if (!found) {
+        return res.status(400).json({ error: `Item not found: ${itemNumber}` });
+      }
+      inserts.push({ itemId: found.id, quantity });
+      totalQuantity += quantity;
+    }
+
+    if (inserts.length === 0) {
+      return res.status(400).json({ error: 'No valid items after validation' });
+    }
+
+    const updateHeader = touchTimestamp
+      ? db.prepare(`UPDATE orders SET customerName = ?, notes = ?, totalQuantity = ?, createdAt = datetime('now') WHERE id = ?`)
+      : db.prepare(`UPDATE orders SET customerName = ?, notes = ?, totalQuantity = ? WHERE id = ?`);
+
+    const deleteItems = db.prepare(`DELETE FROM order_items WHERE orderId = ?`);
+    const insertItem  = db.prepare(`INSERT INTO order_items (orderId, itemId, quantity) VALUES (?, ?, ?)`);
+
+    const tx = db.transaction(() => {
+      updateHeader.run(customerName, notes || '', totalQuantity, orderId);
+      deleteItems.run(orderId);
+      for (const row of inserts) {
+        insertItem.run(orderId, row.itemId, row.quantity);
+      }
+    });
+
+    tx();
+
+    const updated = getOrderWithItems(orderId);
+    res.status(200).json(updated);
+  } catch (err) {
+    console.error('PUT /api/orders/:id failed:', err);
+    res.status(500).json({ error: 'Failed to update order' });
+  }
+});
 
 // =====================
 // Items Routes
@@ -197,59 +215,6 @@ app.post('/api/items', (req, res) => {
     res.status(500).json({ error: 'Failed to save item' });
   }
 });
-
-// PUT update order in-place (keep same ID). If `touchTimestamp: true`, bump createdAt.
-app.put('/api/orders/:id', (req, res) => {
-  const orderId = Number(req.params.id);
-  const { customerName, notes, items, touchTimestamp } = req.body || {};
-
-  if (!orderId || !customerName || !Array.isArray(items) || items.length === 0) {
-    return res.status(400).json({ error: 'Invalid payload: require customerName and non-empty items[]' });
-  }
-
-  try {
-    const exists = db.prepare('SELECT id FROM orders WHERE id = ?').get(orderId);
-    if (!exists) return res.status(404).json({ error: 'Order not found' });
-
-    const updateHeader =
-      touchTimestamp
-        ? db.prepare("UPDATE orders SET customerName = ?, notes = ?, createdAt = datetime('now') WHERE id = ?")
-        : db.prepare("UPDATE orders SET customerName = ?, notes = ? WHERE id = ?");
-
-    const deleteItems = db.prepare("DELETE FROM order_items WHERE orderId = ?");
-    const insertItem  = db.prepare("INSERT INTO order_items (orderId, itemNumber, quantity) VALUES (?, ?, ?)");
-
-    const saveTx = db.transaction(() => {
-      updateHeader.run(customerName, notes || '', orderId);
-      deleteItems.run(orderId);
-      for (const it of items) {
-        const itemNumber = (it.itemNumber || '').trim();
-        const quantity = Number(it.quantity) || 0;
-        if (!itemNumber || quantity <= 0) continue;
-        insertItem.run(orderId, itemNumber, quantity);
-      }
-    });
-
-    saveTx(); // run the transaction
-
-    // Return updated order with items so the client can rely on it
-    const updated = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
-    const updatedItems = db.prepare(`
-      SELECT oi.itemNumber, oi.quantity,
-             i.name, i.category, i.collection
-      FROM order_items oi
-      LEFT JOIN items i ON i.itemNumber = oi.itemNumber
-      WHERE oi.orderId = ?
-      ORDER BY oi.rowid ASC
-    `).all(orderId);
-
-    res.status(200).json({ ...updated, items: updatedItems });
-  } catch (err) {
-    console.error('PUT /api/orders/:id failed:', err);
-    res.status(500).json({ error: 'Failed to update order' });
-  }
-});
-
 
 app.delete('/api/items/:id', (req, res) => {
   items.deleteItem(req.params.id);
@@ -287,24 +252,21 @@ app.delete('/api/variants/:id', (req, res) => {
 // =====================
 // Create New Order
 // =====================
+// NOTE: This route currently decrements inventory immediately, matching your existing code.
+// If you want to move inventory deduction to a separate "process" step, we can change this later.
 app.post('/api/orders', (req, res) => {
   const { customerName, items: orderItems, notes } = req.body;
 
-  if (!orderItems || orderItems.length === 0) {
+  if (!Array.isArray(orderItems) || orderItems.length === 0) {
     return res.status(400).json({ error: 'No items in order' });
   }
 
-  const totalQuantity = orderItems.reduce((sum, item) => sum + item.quantity, 0);
-
-  const insertOrder = db.prepare(`
-  INSERT INTO orders (customerName, totalQuantity, notes)
-  VALUES (?, ?, ?)
-`);
-const info = insertOrder.run(customerName || '', totalQuantity, notes || '');
-
-  const orderId = info.lastInsertRowid;
-
+  // Resolve itemNumbers to itemIds, compute totalQuantity
   const findItemId = db.prepare(`SELECT id FROM items WHERE itemNumber = ?`);
+  const insertOrder = db.prepare(`
+    INSERT INTO orders (customerName, totalQuantity, notes)
+    VALUES (?, ?, ?)
+  `);
   const insertOrderItem = db.prepare(`
     INSERT INTO order_items (orderId, itemId, quantity)
     VALUES (?, ?, ?)
@@ -314,23 +276,41 @@ const info = insertOrder.run(customerName || '', totalQuantity, notes || '');
   `);
 
   try {
-    const transaction = db.transaction(() => {
-      for (const item of orderItems) {
-        const found = findItemId.get(item.itemNumber);
-        if (!found) {
-          throw new Error(`Item not found: ${item.itemNumber}`);
-        }
-        insertOrderItem.run(orderId, found.id, item.quantity);
-        updateInventory.run(item.quantity, found.id);
+    // Map to itemIds first (validate all)
+    const mapped = [];
+    let totalQuantity = 0;
+    for (const item of orderItems) {
+      const found = findItemId.get(item.itemNumber);
+      if (!found) {
+        return res.status(400).json({ error: `Item not found: ${item.itemNumber}` });
       }
+      const qty = Number(item.quantity) || 0;
+      if (qty <= 0) continue;
+      totalQuantity += qty;
+      mapped.push({ itemId: found.id, quantity: qty });
+    }
+
+    if (mapped.length === 0) {
+      return res.status(400).json({ error: 'No valid items after validation' });
+    }
+
+    const tx = db.transaction(() => {
+      const info = insertOrder.run(customerName || '', totalQuantity, notes || '');
+      const orderId = info.lastInsertRowid;
+
+      for (const row of mapped) {
+        insertOrderItem.run(orderId, row.itemId, row.quantity);
+        updateInventory.run(row.quantity, row.itemId);
+      }
+
+      // Return the new order id
+      res.json({ success: true, id: orderId });
     });
 
-    transaction();
-
-    res.json({ success: true, orderId });
+    tx();
   } catch (err) {
-    console.error(err);
-    res.status(400).json({ error: err.message });
+    console.error('POST /api/orders failed:', err);
+    res.status(500).json({ error: 'Failed to create order' });
   }
 });
 
@@ -338,12 +318,12 @@ const info = insertOrder.run(customerName || '', totalQuantity, notes || '');
 // Delete Order Route
 // =====================
 app.delete('/api/orders/:id', (req, res) => {
-  const id = req.params.id;
+  const id = Number(req.params.id);
+  // If you need to restore inventory on delete, add it here.
   db.prepare('DELETE FROM order_items WHERE orderId = ?').run(id);
   db.prepare('DELETE FROM orders WHERE id = ?').run(id);
   res.json({ success: true });
 });
-
 
 // =====================
 // Server Start
